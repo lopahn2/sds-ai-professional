@@ -1,0 +1,104 @@
+dependencies:
+  order:
+  - inventory
+  catalog:
+  - inventory
+  payment:
+  - trade-member
+  notification:
+  - delivery-member
+  delivery:
+  - notification
+llm:
+  provider: codex_cli
+  timeout_s: 180
+  roles:
+    router:
+      model: gpt-6-luna
+      effort: low
+    signal_analyst:
+      model: gpt-6-luna
+      effort: low
+    result_verifier:
+      model: gpt-6.2-sol
+      effort: low
+    evidence_curator:
+      model: gpt-6.2-sol
+      effort: medium
+    safety_verifier:
+      model: gpt-6.2-astra
+      effort: xhigh
+change_auto_create: false
+# 2026-11-13: 활성 환경은 dev/prd 두 개다. 감시·수집·조치·승격은 이 목록만 대상으로 한다.
+target_namespaces:
+- dev
+- prd
+# 퇴역 환경(stg)은 과거 사건·감사·CSV 조회 필터에만 쓴다. 새 감시·수집·조치 대상이 아니다.
+historical_namespaces:
+- stg
+# KW-03은 현재 리비전의 Pod와 PVC에 관련된 반복 kubelet FailedMount로 접수한다.
+workload_state_signals_enabled: true
+workload_state_signal_workloads:
+- lp-eval-kw03
+# 제한된 자율 복구: SIMPLE 분석이 검증되지 않은 이관으로 끝날 때 NORMAL Group으로 한 번 재분석한다.
+# 권한·데이터 경계(authority_boundary)에는 적용하지 않으며 시도 횟수는 RecoveryPolicy 상한을 따른다.
+recovery:
+  simple_reanalysis_level: NORMAL
+# 2026-11-28 소유자 결정: 운영자 인계 대신 AI가 계획(사전 검증·원복 포함)을 쓰고, 운영자 승인 1회 뒤 AI가 실행한다.
+# 의존 서비스 쓰기는 이번 라운드에서 비활성화한다. 진단 조회는 소유자가 조회 전용 read_user를 준비한 서비스에서만 가능하다.
+# HBA 진단에는 소유자가 설치한 고정 열 뷰의 스키마와 이름(hba_view)도 필요하다.
+# 실행 권한은 등록한 Pod 이름으로 제한한다 (scripts/gen-dependency-rbac.py로 생성).
+autonomy:
+  plans_enabled: true
+  self_loop_enabled: true
+  dependency_exec_enabled: false
+  dependency_services:
+  - name: trade-db
+    namespace: liveprobe-data
+    pod_name: trade-db-0
+    pod_selector: {app: trade-db}
+  - name: business-db
+    namespace: liveprobe-data
+    pod_name: business-db-0
+    pod_selector: {app: business-db}
+  - name: delivery-db
+    namespace: liveprobe-data
+    pod_name: delivery-db-0
+    pod_selector: {app: delivery-db}
+  - name: shop-db-0
+    namespace: dev
+    pod_name: shop-db-0
+    pod_selector: {app: shop-db}
+    operations: [sql_read]
+    read_user: liveprobe_diag
+    activity_view: liveprobe_diag.activity_sessions
+  - name: shop-db-node-0
+    namespace: dev
+    pod_name: shop-db-node-0
+    pod_selector: {app: shop-db-node}
+    operations: [sql_read]
+    read_user: liveprobe_diag
+    hba_view: liveprobe_diag.hba_rules
+    activity_view: liveprobe_diag.activity_sessions
+  - name: shop-db-node-1
+    namespace: dev
+    workloads: [dev/shop-stock, dev/shop-order]
+    pod_name: shop-db-node-1
+    pod_selector: {app: shop-db-node}
+    operations: [sql_read, hba_rule]
+    read_user: liveprobe_diag
+    hba_view: liveprobe_diag.hba_rules
+    activity_view: liveprobe_diag.activity_sessions
+    pod_uid_env: LIVEPROBE_FIXTURE_POD_UID
+    client_cidr: 10.42.0.0/16
+  - name: shop-db-node-2
+    namespace: dev
+    workloads: [dev/shop-stock, dev/shop-order]
+    pod_name: shop-db-node-2
+    pod_selector: {app: shop-db-node}
+    operations: [sql_read, hba_rule]
+    read_user: liveprobe_diag
+    hba_view: liveprobe_diag.hba_rules
+    activity_view: liveprobe_diag.activity_sessions
+    pod_uid_env: LIVEPROBE_FIXTURE_POD_UID
+    client_cidr: 10.42.0.0/24

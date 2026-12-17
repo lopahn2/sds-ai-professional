@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: liveprobe-copy-test
+  labels:
+    app.kubernetes.io/part-of: shopfront-copy-test
+    evaluation.liveprobe.io/purpose: copy-test

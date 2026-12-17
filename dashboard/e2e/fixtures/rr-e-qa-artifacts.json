@@ -1,0 +1,126 @@
+{
+  "qa": {
+    "receipt_id": "3c16b244b620401e5c5638b0cd05233d484bc66a6fcc7b4fd16b814acd60ce40",
+    "accepted": true,
+    "outcome": "failed",
+    "screenshot_capture_complete": true,
+    "screenshot_steps_kept": [
+      "first/open",
+      "first/input",
+      "first/submit",
+      "first/network",
+      "first/search_dom",
+      "first/detail_submit",
+      "first/detail_network",
+      "first/dom",
+      "first/independent_read",
+      "second/open",
+      "second/input",
+      "second/submit",
+      "second/network",
+      "second/search_dom"
+    ],
+    "steps": [
+      {
+        "id": "first/open",
+        "status": "passed",
+        "screenshot_sha256": "a53e84ed4833726da85d496b1d989f97450f0b81c3d2c330290ea6ef88ee41d1",
+        "summary_ko": "등록된 dev 화면을 열었습니다."
+      },
+      {
+        "id": "first/input",
+        "status": "passed",
+        "screenshot_sha256": "f31fe392ea3f5a44c3ef8315e11b89605415097e3363598bc83ce3b7521df8ac",
+        "summary_ko": "입력 항목의 값 a를 확인했습니다."
+      },
+      {
+        "id": "first/submit",
+        "status": "passed",
+        "screenshot_sha256": "2a97b881ea15bfd60e2b95da02f1850b194386c782ab36893d4f0bdc3a8d8d91",
+        "summary_ko": "선택한 조회에서 발생한 GET 요청을 확인했습니다."
+      },
+      {
+        "id": "first/network",
+        "status": "passed",
+        "screenshot_sha256": "df47668db303bc3bf0e6f905ec51f5eae69201b17255db58466de82d7ef4bc96",
+        "summary_ko": "HTTP 200 응답을 받았습니다."
+      },
+      {
+        "id": "first/search_dom",
+        "status": "passed",
+        "screenshot_sha256": "41e598f25e897859333f5104b2f22535720c37ee9bbfeaded30892654feefe19",
+        "summary_ko": "검색 결과 건수와 첫 상품 이름을 대조했습니다."
+      },
+      {
+        "id": "first/detail_submit",
+        "status": "passed",
+        "screenshot_sha256": "73c4b6d4e52c9641a4f15a547bcd62faa306d0177abdd91fd300bd635358c7a2",
+        "summary_ko": "선택한 상품의 상세 요청을 확인했습니다."
+      },
+      {
+        "id": "first/detail_network",
+        "status": "passed",
+        "screenshot_sha256": "7fe66b2e4c31f04cf31fc14241ae909be749384b8a696554c67d10100b729dae",
+        "summary_ko": "상품 상세 응답이 개발자 시험과 일치합니다."
+      },
+      {
+        "id": "first/dom",
+        "status": "passed",
+        "screenshot_sha256": "007ac5bb02040485896734f6a3be997d896f7a79742bf10693d190bf3090485c",
+        "summary_ko": "가격 100 · 재고 4"
+      },
+      {
+        "id": "first/independent_read",
+        "status": "passed",
+        "screenshot_sha256": "412370a2b203f17047dc2b35a7ac633e284c11d4ea9bb5be27d0d358fcc15a56",
+        "summary_ko": "독립 조회 HTTP 200 · 업무 응답과 일치합니다."
+      },
+      {
+        "id": "second/open",
+        "status": "passed",
+        "screenshot_sha256": "ee33932c144aef7ac28052671ec5c9fe1a965746dc6700e93477e3933fb5b3cd",
+        "summary_ko": "등록된 dev 화면을 열었습니다."
+      },
+      {
+        "id": "second/input",
+        "status": "passed",
+        "screenshot_sha256": "a745e047bf26ba0188684250315dede29b44ba5b8e084e6d0296f81fb868ac2d",
+        "summary_ko": "입력 항목의 값 a를 확인했습니다."
+      },
+      {
+        "id": "second/submit",
+        "status": "passed",
+        "screenshot_sha256": "52a05af3a70602c5530cd76385519a8692b320c42c8e3b04277dfa86044d7e34",
+        "summary_ko": "선택한 조회에서 발생한 GET 요청을 확인했습니다."
+      },
+      {
+        "id": "second/network",
+        "status": "passed",
+        "screenshot_sha256": "c36bb0a74bd3957e418ea3f0c6911703c7187ab5f904c471f7c215a40dfdc87d",
+        "summary_ko": "HTTP 200 응답을 받았습니다."
+      },
+      {
+        "id": "second/search_dom",
+        "status": "failed",
+        "screenshot_sha256": "6fcb6c7c75059acca626558b9b5d3855325ca8777d9b3a7b6fbfb19d80e3ebcf",
+        "summary_ko": "업무 값이 기대 결과와 일치하지 않았습니다."
+      }
+    ]
+  },
+  "pngs": {
+    "a53e84ed4833726da85d496b1d989f97450f0b81c3d2c330290ea6ef88ee41d1": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOIf/MaAAPkAjfo1P0oAAAAAElFTkSuQmCC",
+    "f31fe392ea3f5a44c3ef8315e11b89605415097e3363598bc83ce3b7521df8ac": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPIbtsEAAMDAaStX4ySAAAAAElFTkSuQmCC",
+    "2a97b881ea15bfd60e2b95da02f1850b194386c782ab36893d4f0bdc3a8d8d91": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGO4UhwHAAPEAaZ6Xjs3AAAAAElFTkSuQmCC",
+    "df47668db303bc3bf0e6f905ec51f5eae69201b17255db58466de82d7ef4bc96": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPwY3cAAAE8AJbs2wpiAAAAAElFTkSuQmCC",
+    "41e598f25e897859333f5104b2f22535720c37ee9bbfeaded30892654feefe19": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPwVioHAAGgAOVD9I6mAAAAAElFTkSuQmCC",
+    "73c4b6d4e52c9641a4f15a547bcd62faa306d0177abdd91fd300bd635358c7a2": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGN4rysEAAM9AS9j1qNNAAAAAElFTkSuQmCC",
+    "7fe66b2e4c31f04cf31fc14241ae909be749384b8a696554c67d10100b729dae": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGN4/u0AAAVlAp4eiUi/AAAAAElFTkSuQmCC",
+    "007ac5bb02040485896734f6a3be997d896f7a79742bf10693d190bf3090485c": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOoZMoEAAHcAOWVSXxFAAAAAElFTkSuQmCC",
+    "412370a2b203f17047dc2b35a7ac633e284c11d4ea9bb5be27d0d358fcc15a56": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQSXICAAGOANE3Doa+AAAAAElFTkSuQmCC",
+    "ee33932c144aef7ac28052671ec5c9fe1a965746dc6700e93477e3933fb5b3cd": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQjJADAAEdAJB6N9/eAAAAAElFTkSuQmCC",
+    "a745e047bf26ba0188684250315dede29b44ba5b8e084e6d0296f81fb868ac2d": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPwcrkDAAJGAWvXuFAnAAAAAElFTkSuQmCC",
+    "52a05af3a70602c5530cd76385519a8692b320c42c8e3b04277dfa86044d7e34": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPwP6ENAAKsAUOa28lOAAAAAElFTkSuQmCC",
+    "c36bb0a74bd3957e418ea3f0c6911703c7187ab5f904c471f7c215a40dfdc87d": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPIDrwCAAK7AZHAvrGxAAAAAElFTkSuQmCC",
+    "6fcb6c7c75059acca626558b9b5d3855325ca8777d9b3a7b6fbfb19d80e3ebcf": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOwv70YAAMaAb5edEFnAAAAAElFTkSuQmCC"
+  }
+}

@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+configMapGenerator:
+  - name: liveprobe-core-source-config
+    namespace: liveprobe-system
+    files:
+      - application-profiles.json
+      - system-catalog.json

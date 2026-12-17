@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# The including overlay supplies the namespaces for its registered dependency Pods.
+resources:
+  - dependency-executor.yaml
+
+# Wait for the token controller before starting the API in opted-in environments.
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: liveprobe-api
+        namespace: liveprobe-system
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: dependency-executor
+                secret:
+                  optional: false

@@ -1,0 +1,563 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alloy
+  namespace: liveprobe-observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: liveprobe-alloy
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: liveprobe-alloy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: liveprobe-alloy
+subjects:
+  - kind: ServiceAccount
+    name: alloy
+    namespace: liveprobe-observability
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy-config
+  namespace: liveprobe-observability
+data:
+  config.alloy: |
+    import.file "logs" {
+      filename = file.path_join(module_path, "redaction.alloy")
+    }
+
+    // Pod logs and events use the Kubernetes API.
+    discovery.kubernetes "pods" {
+      role = "pod"
+    }
+
+    discovery.relabel "pods" {
+      targets = discovery.kubernetes.pods.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_label_app"]
+        target_label  = "app"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_part_of"]
+        target_label  = "system"
+      }
+    }
+
+    loki.source.kubernetes "pods" {
+      targets    = discovery.relabel.pods.output
+      forward_to = [loki.process.bounded.receiver]
+    }
+
+    // The API forwards events with the involved object's UID in the JSON body.
+    loki.source.api "events" {
+      http {
+        listen_address = "0.0.0.0"
+        listen_port    = 3500
+      }
+
+      use_incoming_timestamp = true
+      forward_to             = [loki.process.events.receiver]
+    }
+
+    loki.process "events" {
+      forward_to = [logs.guard.events.receiver]
+
+      stage.static_labels {
+        values = { source = "k8s_event" }
+      }
+      stage.label_keep {
+        values = ["namespace", "source"]
+      }
+    }
+
+    logs.guard "events" {
+      forward_to = [loki.write.default.receiver]
+    }
+
+    logs.guard "pods" {
+      forward_to = [logs.join.pods.receiver]
+    }
+
+    logs.join "pods" {
+      forward_to = [loki.write.default.receiver]
+    }
+
+    // Keep pod stream labels bounded.
+    loki.process "bounded" {
+      forward_to = [logs.guard.pods.receiver]
+
+      stage.label_keep {
+        values = ["namespace", "app", "system", "pod", "container"]
+      }
+    }
+
+    loki.write "default" {
+      endpoint {
+        url = "http://loki.liveprobe-observability.svc:3100/loki/api/v1/push"
+      }
+    }
+  node.alloy: |
+    import.file "logs" {
+      filename = file.path_join(module_path, "redaction.alloy")
+    }
+
+    loki.source.file "node" {
+      targets = [
+        { __path__ = "/host/var/log/messages", file = "messages" },
+        { __path__ = "/host/var/log/docker.log", file = "docker.log" },
+      ]
+      forward_to    = [logs.guard.node.receiver]
+      tail_from_end = false
+
+      file_match {
+        enabled = true
+      }
+    }
+
+    loki.process "node" {
+      forward_to = [loki.write.default.receiver]
+
+      stage.regex {
+        expression = `^(?:\[|time="?)?(?P<original_time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?:[ "\]]|$)`
+      }
+      stage.regex {
+        expression = `^(?P<syslog_time>[A-Z][a-z]{2} +\d{1,2} +\d\d:\d\d:\d\d)`
+      }
+      // Syslog dates omit a year and zone. Keep them for operations with an
+      // inferred timestamp and reserve verified timestamps for evaluation.
+      stage.timestamp {
+        source = "syslog_time"
+        format = "Jan _2 15:04:05"
+        action_on_failure = "skip"
+      }
+      stage.timestamp {
+        source = "original_time"
+        format = "RFC3339Nano"
+        action_on_failure = "skip"
+      }
+      stage.template {
+        source   = "original_time_parsed"
+        template = `{{ if .original_time }}{{ $date := toDate "2006-01-02T15:04:05.999999999Z07:00" .original_time }}{{ not $date.IsZero }}{{ else }}false{{ end }}`
+      }
+      stage.labels {
+        values = { original_time_parsed = "" }
+      }
+      stage.drop {
+        older_than = "47h"
+      }
+      stage.static_labels {
+        values = { source = "node", node = sys.env("NODE_NAME") }
+      }
+      stage.label_keep {
+        values = ["source", "node", "file", "original_time_parsed"]
+      }
+    }
+
+    logs.guard "node" {
+      forward_to = [logs.join.node.receiver]
+    }
+
+    logs.join "node" {
+      forward_to = [loki.process.node.receiver]
+    }
+
+    loki.write "default" {
+      endpoint {
+        url = "http://loki.liveprobe-observability.svc:3100/loki/api/v1/push"
+      }
+    }
+
+  redaction.alloy: |
+    // BEGIN GENERATED REDACTION GUARD
+    // Filter physical lines before multiline framing can buffer them.
+    declare "guard" {
+      argument "forward_to" {}
+
+      loki.process "guard" {
+        forward_to = argument.forward_to.value
+
+        stage.template {
+          source   = "safe_line"
+          template = `{{- define "mask" -}}
+            {{- $text := .text -}}
+            {{- range .rules.values -}}
+              {{- $text = regexReplaceAll .pattern $text .replacement -}}
+            {{- end -}}
+            {{- template "material" (dict "text" $text "rules" .rules "out" .out) -}}
+          {{- end -}}
+          {{- define "plain" -}}
+            {{- $rest := .body -}}
+            {{- $result := "" -}}
+            {{- $assignment := .rules.assignment -}}
+            {{- range regexFindAll $assignment $rest -1 -}}
+              {{- $head := regexFind (printf "(?s)^.*?%s" $assignment) $rest -}}
+              {{- if eq $head "" -}}{{- break -}}{{- end -}}
+              {{- $rest = TrimPrefix $rest $head -}}
+              {{- $raw := regexFind $.rules.value $rest -}}
+              {{- $rest = TrimPrefix $rest $raw -}}
+              {{- if or (regexMatch $.rules.header $head) (eq $raw "") (not (regexMatch $.rules.delimiter $rest)) -}}
+                {{- $result = print $result $head $.rules.redacted -}}
+                {{- $rest = "" -}}
+                {{- break -}}
+              {{- end -}}
+              {{- $quote := regexFind "^['\"]" $raw -}}
+              {{- $result = printf "%s%s%s%s%s" $result $head $quote $.rules.redacted $quote -}}
+            {{- end -}}
+            {{- template "mask" (dict "text" (print $result $rest) "rules" .rules "out" .out) -}}
+          {{- end -}}
+          {{- define "value" -}}
+            {{- $value := .value -}}
+            {{- if kindIs "map" $value -}}
+              {{- $object := dict -}}
+              {{- range $key, $item := $value -}}
+                {{- $safe := dict -}}
+                {{- template "mask" (dict "text" $key "rules" $.rules "out" $safe) -}}
+                {{- $keyName := trimAll $.rules.spaceChars $key -}}
+                {{- if or (regexMatch $.rules.sensitiveKey (regexReplaceAll "-" $keyName "_"))
+                          (regexMatch $.rules.assignmentKey (print $keyName "=")) -}}
+                  {{- $_ := set $object $safe.value $.rules.redacted -}}
+                {{- else -}}
+                  {{- $out := dict -}}
+                  {{- template "value" (dict "value" $item "state" $.state "rules" $.rules "out" $out) -}}
+                  {{- $_ := set $object $safe.value $out.value -}}
+                {{- end -}}
+              {{- end -}}
+              {{- $value = $object -}}
+            {{- else if and (kindIs "slice" $value) (gt (len $value) 0) -}}
+              {{- $items := list -}}
+              {{- range $item := $value -}}
+                {{- $out := dict -}}
+                {{- template "value" (dict "value" $item "state" $.state "rules" $.rules "out" $out) -}}
+                {{- $items = append $items $out.value -}}
+              {{- end -}}
+              {{- $value = $items -}}
+            {{- else if kindIs "string" $value -}}
+              {{- $out := dict -}}
+              {{- template "record" (dict "line" $value "state" .state "rules" .rules "out" $out) -}}
+              {{- $value = $out.value -}}
+            {{- end -}}
+            {{- $_ := set .out "value" $value -}}
+          {{- end -}}
+          {{- define "material" -}}
+            {{- $text := .text -}}
+            {{- $rules := .rules -}}
+            {{- $separators := regexSplit $rules.materialWord $text -1 -}}
+            {{- $safe := index $separators 0 -}}
+            {{- range $index, $word := regexFindAll $rules.materialWord $text -1 -}}
+              {{- $candidate := trimAll $rules.trim $word -}}
+              {{- if not (regexMatch $rules.numericField $candidate) -}}
+                {{- $reference := regexMatch $rules.reference $candidate -}}
+                {{- $between := regexSplit $rules.base64Token $word -1 -}}
+                {{- $masked := index $between 0 -}}
+                {{- range $position, $token := regexFindAll $rules.base64Token $word -1 -}}
+                  {{- if or (regexMatch $rules.base64Symbol $token)
+                             (and (not $reference) (contains "/" $token))
+                             (and (regexMatch $rules.digit $token)
+                                  (regexMatch $rules.upper $token)
+                                  (regexMatch $rules.lower $token)) -}}
+                    {{- $token = $rules.keyMaterialMask -}}
+                  {{- end -}}
+                  {{- $masked = print $masked $token (index $between (add $position 1)) -}}
+                {{- end -}}
+                {{- $word = $masked -}}
+              {{- end -}}
+              {{- $safe = print $safe $word (index $separators (add $index 1)) -}}
+            {{- end -}}
+            {{- $_ := set .out "value" $safe -}}
+          {{- end -}}
+          {{- define "json_member_count" -}}
+            {{- $members := 0 -}}
+            {{- range regexFindAll .pattern .body -1 -}}
+              {{- if hasSuffix ":" . -}}{{- $members = add $members 1 -}}{{- end -}}
+            {{- end -}}
+            {{- $_ := set .out "members" $members -}}
+          {{- end -}}
+          {{- define "record" -}}
+            {{- $line := .line -}}
+            {{- if regexMatch .rules.pem $line -}}{{- $_ := set .state "drop" true -}}{{- end -}}
+            {{- if not .state.drop -}}
+              {{- $prefix := regexFind .rules.prefix $line -}}
+              {{- $body := TrimPrefix $line $prefix -}}
+              {{- $safePrefix := dict -}}
+              {{- template "mask" (dict "text" $prefix "rules" .rules "out" $safePrefix) -}}
+              {{- $parsed := fromJson $body -}}
+              {{- $out := dict -}}
+              {{- if or (kindIs "map" $parsed) (kindIs "slice" $parsed) -}}
+                {{- template "value" (dict "value" $parsed "state" .state "rules" .rules "out" $out) -}}
+                {{- $safeBody := mustToJson $out.value -}}
+                {{- if eq $safeBody (mustToJson $parsed) -}}
+                  {{- /* A parser can discard duplicate members even when masking changes nothing. */ -}}
+                  {{- $inputMembers := dict -}}
+                  {{- $safeMembers := dict -}}
+                  {{- template "json_member_count" (dict "pattern" .rules.jsonMember "body" $body "out" $inputMembers) -}}
+                  {{- template "json_member_count" (dict "pattern" .rules.jsonMember "body" $safeBody "out" $safeMembers) -}}
+                  {{- if eq $inputMembers.members $safeMembers.members -}}{{- $safeBody = $body -}}{{- end -}}
+                {{- end -}}
+                {{- $line = print $safePrefix.value $safeBody -}}
+              {{- else -}}
+                {{- template "plain" (dict "body" $body "rules" .rules "out" $out) -}}
+                {{- $line = print $safePrefix.value $out.value -}}
+              {{- end -}}
+            {{- end -}}
+            {{- $_ := set .out "value" $line -}}
+          {{- end -}}
+          {{- $rules := dict
+            "prefix" "(?i)(?i)^[ \\t]*(?:(?:\\[?\\d{4}-\\d\\d-\\d\\d[T ]\\d\\d:\\d\\d:\\d\\d[^ \\t\\r\\n]*|time=\"\\d{4}-\\d\\d-\\d\\dT[^\"\\r\\n]+\"|[IWEF]\\d{4} [^\\]\\r\\n]+\\]|[A-Z][a-z]{2} +\\d{1,2} +\\d\\d:\\d\\d:\\d\\d \\S+ \\S+:|(?:stdout|stderr) [FP]|(?:trace|debug|info|warn(?:ing)?|error|fatal):?)[ \\t]+)*"
+            "pem" "(?i)-----(BEGIN|END) [A-Z0-9][A-Z0-9 -]*?-----"
+            "header" "(?i)\\b(?:authorization|proxy[_-]authorization|(?:set[_-])?cookie2?|x[_-](?:api[_-]?key|(?:[\\w-]+[_-])?token))(?:\\\\?[\"'])?\\s*[:=]\\s*$"
+            "assignment" "(?i)\\b(?:(?P<header>authorization|proxy[_-]authorization|(?:set[_-])?cookie2?|x[_-](?:api[_-]?key|(?:[\\w-]+[_-])?token))|password|passwd|pgpassword|pwd|secret|client[_-]secret|api[_-]?key|(?:access|refresh|id)[_-]token|(?:auth[_-]?)?token|private[_-]key|credentials?|[\\w-]+[_-](?:password|passwd|secret|api[_-]key|private[_-]key|token))(?:\\\\?[\"'])?\\s*[:=]\\s*"
+            "assignmentKey" "^(?:(?i)\\b(?:(?P<header>authorization|proxy[_-]authorization|(?:set[_-])?cookie2?|x[_-](?:api[_-]?key|(?:[\\w-]+[_-])?token))|password|passwd|pgpassword|pwd|secret|client[_-]secret|api[_-]?key|(?:access|refresh|id)[_-]token|(?:auth[_-]?)?token|private[_-]key|credentials?|[\\w-]+[_-](?:password|passwd|secret|api[_-]key|private[_-]key|token))(?:\\\\?[\"'])?\\s*[:=]\\s*)$"
+            "value" "(?i)^(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|\\[REDACTED\\]|\\{[^\\s{}\"'\\\\]+\\}|(?:(?:Bearer|Basic)\\s+)?[^\\s,;&\"'\\[\\]{}\\\\]+)"
+            "delimiter" "^(?:$|[\\s,;}&\\]])"
+            "sensitiveKey" "(?i)^(?:password|passwd|pwd|secret|client_secret|token|auth_token|access_token|refresh_token|id_token|api_key|apikey|x_api_key|authorization|proxy_authorization|cookie|set_cookie|private_key|openai_api_key|anthropic_api_key|claude_code_oauth_token|credentials?)$|(?:_password|_passwd|_secret|_api_key|_private_key)$"
+            "redacted" "[REDACTED]"
+            "spaceChars" " \t\n\r\u000b\f\u001c\u001d\u001e\u001f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+            "materialWord" "[^ \t\n\r\u000b\f\u001c\u001d\u001e\u001f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000]{24,}"
+            "trim" " \t\n\r\u000b\f\u001c\u001d\u001e\u001f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'\"|,\\()[]{}<>;:!?"
+            "base64Token" "[A-Za-z0-9+/=]{24,}"
+            "base64Symbol" "\\+|=$"
+            "digit" "[0-9]"
+            "upper" "[A-Z]"
+            "lower" "[a-z]"
+            "reference" "^(?:(?:path|url|uri|file|filename|doc_key|document_key|image)=)?(?:[a-z][a-z0-9+.-]*://[A-Za-z0-9_.-]+(?::[0-9]+)?(?:/[A-Za-z0-9_.-]+)*/?|/apis?/[a-z0-9_.-]+(?:/[a-z0-9_.-]+){2,}/?|/?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\\.[a-z][a-z0-9]{0,7}|[a-z0-9][a-z0-9_.:/-]*@sha256:[a-f0-9]{64})$"
+            "numericField" "^[a-z][A-Za-z]*=[0-9]{1,9}$"
+            "keyMaterialMask" "[REDACTED_KEY_MATERIAL]"
+            "jsonMember" "\"(?:[^\"\\\\]|\\\\.)*\"(?:[ \\t\\r\\n]*:)?"
+            "values" (list
+              (dict "pattern" "(?i)(\\b[a-z][a-z0-9+.\\-]*://[^:/\\s@]+:)[^@\\s/]+@" "replacement" "${1}[REDACTED]@")
+              (dict "pattern" "sk-[A-Za-z0-9_-]{17,}|(?:sk-(?:proj-|svcacct-|ant-)|\\bsk-)[A-Za-z0-9_-]{8,}" "replacement" "[REDACTED_KEY]")
+              (dict "pattern" "ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}" "replacement" "[REDACTED_KEY]")
+              (dict "pattern" "xox[abpr]-[A-Za-z0-9-]{20,}" "replacement" "[REDACTED_KEY]")
+              (dict "pattern" "(?:AKIA|ASIA)[0-9A-Z]{16}" "replacement" "[REDACTED_KEY]")
+              (dict "pattern" "eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}" "replacement" "[REDACTED_JWT]")
+              (dict "pattern" "(?i)(Bearer\\s+)[A-Za-z0-9._\\-~+/=]{8,}" "replacement" "${1}[REDACTED]")
+              (dict "pattern" "(?i)(Basic\\s+)[A-Za-z0-9+/=]{8,}" "replacement" "${1}[REDACTED]")
+              (dict "pattern" "(?i)(access|refresh|id)_token" "replacement" "${1}-tok")
+            ) -}}
+          {{- $state := dict "drop" false -}}
+          {{- $out := dict -}}
+          {{- template "record" (dict "line" .Entry "state" $state "rules" $rules "out" $out) -}}
+          {{- if not $state.drop -}}{{ $out.value }}{{- end -}}`
+        }
+        stage.drop {
+          source              = "safe_line"
+          expression          = `^$`
+          drop_counter_reason = "unsafe_log_line"
+        }
+        stage.output {
+          source = "safe_line"
+        }
+      }
+
+      export "receiver" {
+        value = loki.process.guard.receiver
+      }
+    }
+    // END GENERATED REDACTION GUARD
+
+    declare "join" {
+      argument "forward_to" {}
+
+      loki.process "join" {
+        forward_to = argument.forward_to.value
+
+        // Use the decoded message for framing while preserving the original line.
+        stage.json {
+          expressions = { wrapped_message = "message || msg || log || MESSAGE" }
+        }
+        stage.template {
+          source   = "framed"
+          template = `{{- $msg := or .wrapped_message .Entry -}}
+            {{- if regexMatch "(?i)^\\{.*\"(?:level|severity|timestamp|@timestamp)\"\\s*:" .Entry -}}F
+            {{- else if regexMatch "(?i)^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[T ]|[A-Z][a-z]{2} +[0-9]{1,2} +[0-9]{2}:|[IWEF][0-9]{4} |time=|\\[|\\{|(?:trace|debug|info|warn(?:ing)?|error|fatal)\\b)" $msg -}}F
+            {{- else -}}C
+            {{- end }} {{ .Entry -}}`
+        }
+        stage.output {
+          source = "framed"
+        }
+        stage.multiline {
+          firstline     = `^F `
+          max_wait_time = "1s"
+          max_lines     = 128
+        }
+        stage.replace {
+          expression = `(?m)^([FC] )`
+          replace    = ""
+        }
+      }
+
+      export "receiver" {
+        value = loki.process.join.receiver
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy
+  namespace: liveprobe-observability
+  labels:
+    app: alloy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alloy
+  template:
+    metadata:
+      labels:
+        app: alloy
+    spec:
+      serviceAccountName: alloy
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.19.2
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - /etc/alloy/config.alloy
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --storage.path=/alloy-data
+            - --stability.level=public-preview
+          ports:
+            - containerPort: 12345
+              name: http
+            - containerPort: 3500
+              name: event-input
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 12345
+            initialDelaySeconds: 5
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+              readOnly: true
+            - name: data
+              mountPath: /alloy-data
+      volumes:
+        - name: config
+          configMap:
+            name: alloy-config
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alloy-events
+  namespace: liveprobe-observability
+spec:
+  selector:
+    app: alloy
+  ports:
+    - name: event-input
+      port: 3500
+      targetPort: event-input
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: alloy-node
+  namespace: liveprobe-observability
+  labels:
+    app: alloy-node
+spec:
+  selector:
+    matchLabels:
+      app: alloy-node
+  template:
+    metadata:
+      labels:
+        app: alloy-node
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+      tolerations:
+        - operator: Exists
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.19.2
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - /etc/alloy/node.alloy
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --storage.path=/alloy-data
+            - --stability.level=public-preview
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 12345
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            # The VM's root-owned syslog files can be mode 0600.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+              readOnly: true
+            - name: data
+              mountPath: /alloy-data
+            - name: node-logs
+              mountPath: /host/var/log
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: alloy-config
+        - name: data
+          emptyDir: {}
+        - name: node-logs
+          hostPath:
+            path: /var/log
+            type: Directory

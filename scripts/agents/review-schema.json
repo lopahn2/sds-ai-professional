@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary_ko", "findings"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["pass", "fail"]},
+    "summary_ko": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "line", "problem_ko", "fix_ko"],
+        "properties": {
+          "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
+          "file": {"type": "string"},
+          "line": {"type": ["integer", "null"]},
+          "problem_ko": {"type": "string"},
+          "fix_ko": {"type": "string"}
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "target_namespaces": ["dev", "prd"],
+  "historical_namespaces": ["stg"]
+}
