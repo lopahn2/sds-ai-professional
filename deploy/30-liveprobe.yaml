@@ -1,0 +1,212 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: liveprobe
+  namespace: liveprobe-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: liveprobe-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events", "services", "endpoints", "namespaces", "nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  # Read-only: the cluster map draws Ingress -> Service routes.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list", "watch"]
+  # Read-only: namespace admission defaults explain limits a Pod has that its template does not.
+  - apiGroups: [""]
+    resources: ["limitranges", "resourcequotas"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apiregistration.k8s.io"]
+    resources: ["apiservices"]
+    resourceNames: ["v1beta1.metrics.k8s.io"]
+    verbs: ["get"]
+  # Read-only: the kubelet tail covers the container a restart replaced.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["list"]
+  # Named owner reads resolve Pod -> DaemonSet and Job -> CronJob chains.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: liveprobe-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: liveprobe-reader
+subjects:
+  - kind: ServiceAccount
+    name: liveprobe
+    namespace: liveprobe-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: liveprobe-config
+  namespace: liveprobe-system
+data:
+  config.yaml: |
+    target_namespaces: [${NAMESPACES_YAML}]
+    dependencies: ${DEPENDENCIES_YAML}
+    policy_mode: ${ACTION_MODE}
+    # Needs the separately installed code-fix runners.
+    change_auto_create: false
+    safe_actions:
+      replicas_max: ${REPLICAS_MAX}
+      memory_limit_min_mi: ${MEMORY_MIN_MI}
+      memory_limit_max_mi: ${MEMORY_MAX_MI}
+    llm:
+      provider: codex_cli
+      timeout_s: 180
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: liveprobe-codex
+  namespace: liveprobe-system
+spec:
+  accessModes: [ReadWriteOnce]
+  #STORAGE_CLASS#
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: liveprobe-api
+  namespace: liveprobe-system
+  labels: {app: liveprobe-api}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: liveprobe-api}
+  template:
+    metadata:
+      labels: {app: liveprobe-api}
+      annotations: {liveprobe.io/config: "${CONFIG_SHA}"}
+    spec:
+      serviceAccountName: liveprobe
+      initContainers:
+        - name: seed-codex-auth
+          image: busybox:1.37
+          # The CLI refreshes its tokens on the volume; only a newly supplied login replaces them.
+          command:
+            - sh
+            - -c
+            - |
+              cmp -s /llm/auth.json /codex/.seeded && [ -f /codex/auth.json ] && exit 0
+              umask 077
+              cp /llm/auth.json /codex/auth.json && cp /llm/auth.json /codex/.seeded
+          volumeMounts:
+            - {name: codex, mountPath: /codex}
+            - {name: llm-auth, mountPath: /llm, readOnly: true}
+      containers:
+        - name: api
+          image: ${API_IMAGE}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 8000}
+          env:
+            - {name: LIVEPROBE_ALLOY_EVENTS_URL, value: "http://alloy-events.liveprobe-observability.svc:3500/loki/api/v1/push"}
+            - name: LIVEPROBE_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: postgres-credentials, key: password}}
+            - name: LIVEPROBE_WEBHOOK_TOKEN
+              valueFrom: {secretKeyRef: {name: liveprobe-webhook, key: token}}
+            - name: CODEX_HOME
+              value: /var/lib/liveprobe/codex
+            - name: ROLLBACK_CONTROLLER_URL
+              value: https://rollback-controller.liveprobe-system.svc:443/undo
+            - {name: LIVEPROBE_HUBBLE_RELAY, value: "${HUBBLE_RELAY}"}
+            # The operator gateway in the dashboard Pod signs approvals with these keys.
+            - {name: LIVEPROBE_LOCAL_READ_KEY_FILE, value: /run/liveprobe-gateway/read}
+            - {name: LIVEPROBE_LOCAL_OPERATOR_KEY_FILE, value: /run/liveprobe-gateway/operator}
+            - {name: LIVEPROBE_LOCAL_GATEWAY_URL, value: "http://127.0.0.1:${PORT}"}
+          startupProbe:
+            httpGet: {path: /api/healthz, port: 8000}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /api/readyz, port: 8000}
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 6
+          # A busy small cluster answers slowly for a while. A restart then would also drop the running analysis.
+          livenessProbe:
+            httpGet: {path: /api/healthz, port: 8000}
+            periodSeconds: 20
+            timeoutSeconds: 15
+            failureThreshold: 9
+          resources:
+            requests: {cpu: 100m, memory: 512Mi}
+            limits: {memory: 1536Mi}
+          volumeMounts:
+            - {name: codex, mountPath: /var/lib/liveprobe/codex}
+            - {name: llm-auth, mountPath: /var/run/secrets/liveprobe-llm, readOnly: true}
+            - {name: config, mountPath: /etc/liveprobe, readOnly: true}
+            - {name: rollback-caller, mountPath: /var/run/secrets/rollback-caller, readOnly: true}
+            - {name: rollback-ca, mountPath: /var/run/rollback-ca, readOnly: true}
+            - {name: rollback-grant, mountPath: /var/run/secrets/rollback-grant, readOnly: true}
+            - {name: safe-action-executor, mountPath: /var/run/secrets/safe-action-executor, readOnly: true}
+            - {name: operator-executor, mountPath: /var/run/secrets/operator-executor, readOnly: true}
+            - {name: secret-writer, mountPath: /var/run/secrets/secret-writer, readOnly: true}
+            - {name: operator-gateway, mountPath: /run/liveprobe-gateway/read, subPath: read, readOnly: true}
+            - {name: operator-gateway, mountPath: /run/liveprobe-gateway/operator, subPath: operator, readOnly: true}
+      volumes:
+        - name: codex
+          persistentVolumeClaim: {claimName: liveprobe-codex}
+        - name: llm-auth
+          secret: {secretName: liveprobe-llm}
+        - name: config
+          configMap: {name: liveprobe-config}
+        - name: rollback-caller
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: liveprobe-rollback, expirationSeconds: 600}
+        - name: rollback-ca
+          configMap: {name: rollback-ca, items: [{key: ca.crt, path: ca.crt}]}
+        - name: rollback-grant
+          secret: {secretName: rollback-action-grant, items: [{key: key, path: key}]}
+        # Separate write identities; the API's own ServiceAccount only reads. Without a token the action fails closed.
+        - name: safe-action-executor
+          secret: {secretName: safe-action-executor-token, optional: true, items: [{key: token, path: token}]}
+        - name: operator-executor
+          secret: {secretName: liveprobe-operator-executor-token, optional: true, items: [{key: token, path: token}]}
+        - name: secret-writer
+          secret: {secretName: liveprobe-secret-writer-token, optional: true, items: [{key: token, path: token}]}
+        - name: operator-gateway
+          secret: {secretName: liveprobe-operator-gateway, defaultMode: 0400}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: liveprobe-api
+  namespace: liveprobe-system
+spec:
+  selector: {app: liveprobe-api}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000}

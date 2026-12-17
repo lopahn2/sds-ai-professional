@@ -1,0 +1,1304 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: liveprobe-observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: liveprobe-prometheus
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "endpoints", "nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  # kubelet /metrics/cadvisor over :10250 with the ServiceAccount token. The kubelet authorizes
+  # this path as `get nodes/metrics` (webhook authz, KubeletFineGrainedAuthz). Deliberately NOT
+  # nodes/proxy (which would also permit kubelet exec/attach/run) and NOT the API-server node proxy.
+  - apiGroups: [""]
+    resources: ["nodes/metrics"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: liveprobe-prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: liveprobe-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: liveprobe-observability
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: liveprobe-observability
+data:
+  prometheus.yml: |
+    # every job inherits a 15s interval / 10s timeout and the global label limits below;
+    # a scrape that exceeds its sample_limit or a label limit fails as a whole (up=0) instead of
+    # silently growing the TSDB. Sized for the 2 CPU / 10GiB single-node cluster (2d / 1500MB retention).
+    global:
+      scrape_interval: 15s
+      scrape_timeout: 10s
+      evaluation_interval: 15s
+      label_limit: 20
+      label_name_length_limit: 64
+      label_value_length_limit: 256
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ["alertmanager.liveprobe-observability.svc:9093"]
+    rule_files:
+      - /etc/prometheus/rules/*.yml
+    scrape_configs:
+      - job_name: prometheus
+        sample_limit: 3000
+        static_configs:
+          - targets: ["localhost:9090"]
+      # KSM spans all namespaces (Secret collection remains disabled). Only the series
+      # the plan needs are ingested: pod phase/readiness/restarts/waiting+terminated reasons (Family 1/2),
+      # container limits (Family 2 context), deployment/replicaset replicas and endpoint readiness
+      # (Family 1 no-endpoints), node/namespace health. Everything else KSM exposes is dropped.
+      - job_name: kube-state-metrics
+        sample_limit: 20000
+        static_configs:
+          - targets: ["kube-state-metrics.liveprobe-observability.svc:8080"]
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            action: keep
+            regex: kube_pod_(info|owner|status_phase|status_ready|container_info|container_status_(restarts_total|ready|running|waiting|waiting_reason|terminated|terminated_reason|last_terminated_reason|last_terminated_exitcode|last_terminated_timestamp)|container_resource_(limits|requests))|kube_deployment_(spec_replicas|status_replicas|status_replicas_(available|unavailable|ready|updated)|status_condition|metadata_generation|status_observed_generation)|kube_replicaset_(owner|spec_replicas|status_ready_replicas)|kube_endpoint_(info|address|ports)|kube_service_info|kube_node_(info|status_(condition|capacity|allocatable))|kube_namespace_status_phase
+      # all namespace pod/container series plus the root cgroup (node CPU/memory).
+      # TLS and nodes/metrics-only authorization remain; retained metric names are bounded.
+      - job_name: kubelet-cadvisor
+        sample_limit: 20000
+        scrape_interval: 15s
+        scrape_timeout: 10s
+        scheme: https
+        metrics_path: /metrics/cadvisor
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_node_address_InternalIP]
+            regex: (.+)
+            replacement: $1:10250
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_node_name]
+            target_label: node
+        metric_relabel_configs:
+          - source_labels: [namespace, id]
+            action: keep
+            regex: ".+;.*|;/"
+          - source_labels: [__name__]
+            action: keep
+            regex: container_(cpu_usage_seconds_total|cpu_cfs_periods_total|cpu_cfs_throttled_periods_total|memory_working_set_bytes|memory_rss|spec_memory_limit_bytes|oom_events_total|last_seen)
+          - regex: name|image
+            action: labeldrop
+      - job_name: kubernetes-pods
+        sample_limit: 5000
+        kubernetes_sd_configs:
+          - role: pod
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_phase]
+            action: keep
+            regex: Running
+          # Istio rewrites sidecar pods' scrape annotations to the merged 15020 endpoint.
+          # Those Envoy series are collected by envoy-stats (higher label_limit); do not duplicate them.
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: drop
+            regex: "15020"
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            target_label: app
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_part_of]
+            target_label: system
+      # moved from mesh-prometheus; Istio/Envoy remain, Kiali does not.
+      - job_name: envoy-stats
+        metrics_path: /stats/prometheus
+        sample_limit: 20000
+        label_limit: 60
+        kubernetes_sd_configs:
+          - role: pod
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            action: keep
+            regex: ".*-envoy-prom"
+          - source_labels: [__meta_kubernetes_pod_phase]
+            action: keep
+            regex: Running
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_uid]
+            target_label: pod_uid
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            action: keep
+            regex: istio_requests_total|istio_request_duration_milliseconds_(bucket|sum|count)|envoy_listener_manager_lds_update_rejected
+          # Keep the established request series on their original label sets.
+          - source_labels: [__name__]
+            regex: istio_requests_total|istio_request_duration_milliseconds_(bucket|sum|count)
+            target_label: pod_uid
+            replacement: ""
+  recording.yml: |
+    groups:
+      - name: liveprobe-recording
+        interval: 30s
+        rules:
+          - record: liveprobe:http_server_requests:rate1m
+            expr: |
+              sum by (namespace, app, status) (
+                rate(http_server_requests_seconds_count{namespace=~"${NAMESPACE_REGEX}"}[1m])
+              )
+          - record: liveprobe:http_server_requests_5xx:ratio_rate1m
+            expr: |
+              sum by (namespace, app) (rate(http_server_requests_seconds_count{namespace=~"${NAMESPACE_REGEX}", status=~"5.."}[1m]))
+              /
+              sum by (namespace, app) (rate(http_server_requests_seconds_count{namespace=~"${NAMESPACE_REGEX}"}[1m]))
+          - record: liveprobe:http_server_requests_latency_seconds:avg_rate1m
+            expr: |
+              sum by (namespace, app) (rate(http_server_requests_seconds_sum{namespace=~"${NAMESPACE_REGEX}", uri!~"/actuator.*"}[1m]))
+              /
+              sum by (namespace, app) (rate(http_server_requests_seconds_count{namespace=~"${NAMESPACE_REGEX}", uri!~"/actuator.*"}[1m]))
+          - record: liveprobe:hikaricp_connections:utilization
+            expr: |
+              max by (namespace, app, pool) (hikaricp_connections_active{namespace=~"${NAMESPACE_REGEX}"})
+              /
+              max by (namespace, app, pool) (hikaricp_connections_max{namespace=~"${NAMESPACE_REGEX}"})
+          # Per-container ratio where cAdvisor has container series, otherwise the pod-level ratio.
+          - record: liveprobe:container_memory_working_set:ratio_limit
+            expr: |
+              (
+                max by (namespace, pod, container) (container_memory_working_set_bytes{namespace=~"${NAMESPACE_REGEX}", container!=""})
+                /
+                max by (namespace, pod, container) (container_spec_memory_limit_bytes{namespace=~"${NAMESPACE_REGEX}", container!=""} > 0)
+              )
+              or on (namespace, pod)
+              (
+                max by (namespace, pod) (container_memory_working_set_bytes{namespace=~"${NAMESPACE_REGEX}", container=""})
+                /
+                max by (namespace, pod) (container_spec_memory_limit_bytes{namespace=~"${NAMESPACE_REGEX}", container=""} > 0)
+              )
+          - record: liveprobe:kube_pod_container_restarts:increase5m
+            expr: |
+              sum by (namespace, pod, container) (
+                increase(kube_pod_container_status_restarts_total{namespace=~"${NAMESPACE_REGEX}"}[5m])
+              )
+          - record: liveprobe:kube_deployment_replicas_unavailable
+            expr: |
+              max by (namespace, deployment) (kube_deployment_status_replicas_unavailable{namespace=~"${NAMESPACE_REGEX}"})
+      - name: liveprobe-route-latency
+        interval: 15s
+        rules:
+          # Both buckets come from the same instrumentation. Missing buckets or idle routes stay unobserved.
+          - record: liveprobe:http_business_route_slow_requests:increase1m
+            expr: |
+              clamp_min(
+                sum by (namespace, app, method, uri) (increase(http_server_requests_seconds_bucket{namespace=~"${NAMESPACE_REGEX}", uri=~"/api/[A-Za-z0-9_./{}-]{1,145}", le="+Inf"}[1m]))
+                - sum by (namespace, app, method, uri) (increase(http_server_requests_seconds_bucket{namespace=~"${NAMESPACE_REGEX}", uri=~"/api/[A-Za-z0-9_./{}-]{1,145}", le="0.5"}[1m])), 0)
+              and on (namespace, app, method, uri)
+                (sum by (namespace, app, method, uri) (increase(http_server_requests_seconds_bucket{namespace=~"${NAMESPACE_REGEX}", uri=~"/api/[A-Za-z0-9_./{}-]{1,145}", le="+Inf"}[1m])) >= 3)
+  alerts.yml: |
+    groups:
+      - name: liveprobe
+        rules:
+          - alert: TargetHigh5xxRate
+            # The service threshold decides; failing /api routes are named where they are observed.
+            expr: |
+              ((sum by (namespace, app, method, uri) (rate(http_server_requests_seconds_count{namespace=~"${NAMESPACE_REGEX}", uri=~"/api/[A-Za-z0-9_./{}-]{1,145}", status=~"5.."}[1m])) > 0)
+               or on (namespace, app) sum by (namespace, app) (rate(http_server_requests_seconds_count{namespace=~"${NAMESPACE_REGEX}", uri!~"/actuator.*", status=~"5.."}[1m])))
+              and on (namespace, app) (sum by (namespace, app) (rate(http_server_requests_seconds_count{namespace=~"${NAMESPACE_REGEX}", uri!~"/actuator.*", status=~"5.."}[1m])) > 0.04)
+            for: 15s
+            labels: {severity: critical}
+            annotations: {summary: "{{ $labels.app }} requests are returning 5xx"}
+          - alert: TargetHighLatency
+            expr: liveprobe:http_server_requests_latency_seconds:avg_rate1m > 0.5
+            for: 0s
+            labels: {severity: warning}
+            annotations: {summary: "{{ $labels.app }} mean response time exceeded 500ms"}
+          - alert: TargetRouteSlowRequests
+            expr: liveprobe:http_business_route_slow_requests:increase1m >= 3
+            for: 0s
+            labels: {severity: warning}
+            annotations: {summary: "{{ $labels.app }} {{ $labels.method }} {{ $labels.uri }} has repeated requests above 500ms"}
+          - alert: TargetProxyListenerUpdateRejected
+            expr: |
+              max by (namespace, pod, pod_uid) (
+                increase(envoy_listener_manager_lds_update_rejected{job="envoy-stats", namespace=~"${NAMESPACE_REGEX}", pod_uid=~".+"}[2m]) > 0
+                and envoy_listener_manager_lds_update_rejected{job="envoy-stats", namespace=~"${NAMESPACE_REGEX}", pod_uid=~".+"}
+                and on (namespace, pod, pod_uid, instance) (up{job="envoy-stats", namespace=~"${NAMESPACE_REGEX}", pod_uid=~".+"} == 1))
+            for: 0s
+            labels: {severity: warning}
+            annotations: {summary: "{{ $labels.pod }} rejected an Envoy listener update. Route impact is unobserved."}
+          - alert: TargetConnectionPoolExhausted
+            expr: liveprobe:hikaricp_connections:utilization >= 0.95
+            for: 0s
+            labels: {severity: critical}
+            annotations: {summary: "{{ $labels.app }} connection pool is exhausted"}
+          - alert: TargetWorkloadCrashLooping
+            expr: max by (namespace, pod, container) (kube_pod_container_status_waiting_reason{namespace=~"${NAMESPACE_REGEX}", reason="CrashLoopBackOff"}) > 0
+            for: 15s
+            labels: {severity: critical}
+            annotations: {summary: "{{ $labels.container }} is crash-looping"}
+          - alert: TargetWorkloadOOMKilled
+            # Kubernetes keeps lastState after recovery, so the exit must be recent and belong to the same Pod UID.
+            expr: |
+              max by (namespace, pod, container) (
+                (kube_pod_container_status_last_terminated_reason{namespace=~"${NAMESPACE_REGEX}", reason="OOMKilled"} > 0)
+                and on (namespace, pod, uid, container)
+                  (time() - kube_pod_container_status_last_terminated_timestamp{namespace=~"${NAMESPACE_REGEX}"} >= 0
+                   and time() - kube_pod_container_status_last_terminated_timestamp{namespace=~"${NAMESPACE_REGEX}"} < 120))
+            for: 0s
+            labels: {severity: critical}
+            annotations: {summary: "{{ $labels.container }} was OOMKilled"}
+          - alert: TargetWorkloadImagePullFailing
+            expr: max by (namespace, pod, container, reason) (kube_pod_container_status_waiting_reason{namespace=~"${NAMESPACE_REGEX}", reason=~"ImagePullBackOff|ErrImagePull"}) > 0
+            for: 0s
+            labels: {severity: warning}
+            annotations: {summary: "{{ $labels.container }} cannot pull its image"}
+          - alert: TargetServiceNoEndpoints
+            expr: |
+              count by (namespace, endpoint) (kube_endpoint_info{namespace=~"${NAMESPACE_REGEX}"})
+              unless count by (namespace, endpoint) (kube_endpoint_address{namespace=~"${NAMESPACE_REGEX}", ready="true"})
+            # Pod replacement can leave a Service briefly without a ready address.
+            for: 10m
+            labels: {severity: critical}
+            annotations: {summary: "{{ $labels.endpoint }} has no ready endpoints"}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-data
+  namespace: liveprobe-observability
+spec:
+  accessModes: ["ReadWriteOnce"]
+  #STORAGE_CLASS#
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: liveprobe-observability
+  labels:
+    app: prometheus
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+      annotations: {liveprobe.io/config: "${CONFIG_SHA}"}
+    spec:
+      serviceAccountName: prometheus
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        runAsNonRoot: true
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.15.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=2d
+            - --storage.tsdb.retention.size=1500MB
+            - --web.enable-lifecycle
+          ports:
+            - containerPort: 9090
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus/prometheus.yml
+              subPath: prometheus.yml
+            - name: config
+              mountPath: /etc/prometheus/rules/alerts.yml
+              subPath: alerts.yml
+            - name: config
+              mountPath: /etc/prometheus/rules/recording.yml
+              subPath: recording.yml
+            - name: data
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: prometheus-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: liveprobe-observability
+spec:
+  selector:
+    app: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: 9090
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kube-state-metrics
+  namespace: liveprobe-observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: liveprobe-kube-state-metrics
+rules:
+  # Standard KSM read permissions, restricted to the resources enabled via --resources.
+  # Secrets and ConfigMaps are intentionally excluded.
+  - apiGroups: [""]
+    resources: ["pods", "services", "endpoints", "nodes", "namespaces"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: liveprobe-kube-state-metrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: liveprobe-kube-state-metrics
+subjects:
+  - kind: ServiceAccount
+    name: kube-state-metrics
+    namespace: liveprobe-observability
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-state-metrics
+  namespace: liveprobe-observability
+  labels:
+    app: kube-state-metrics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kube-state-metrics
+  template:
+    metadata:
+      labels:
+        app: kube-state-metrics
+    spec:
+      serviceAccountName: kube-state-metrics
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+        - name: kube-state-metrics
+          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --resources=pods,services,endpoints,nodes,namespaces,deployments,replicasets
+          ports:
+            - containerPort: 8080
+              name: http-metrics
+            - containerPort: 8081
+              name: telemetry
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8080
+            initialDelaySeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kube-state-metrics
+  namespace: liveprobe-observability
+spec:
+  selector:
+    app: kube-state-metrics
+  ports:
+    - name: http-metrics
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  namespace: liveprobe-observability
+data:
+  alertmanager.yml: |
+    route:
+      receiver: liveprobe
+      group_by: ["alertname", "namespace"]
+      group_wait: 10s
+      group_interval: 30s
+      repeat_interval: 5m
+    receivers:
+      - name: liveprobe
+        webhook_configs:
+          - url: http://liveprobe-api.liveprobe-system.svc:8000/api/hooks/alertmanager
+            send_resolved: true
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/webhook/token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  namespace: liveprobe-observability
+  labels:
+    app: alertmanager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alertmanager
+  template:
+    metadata:
+      labels:
+        app: alertmanager
+      annotations: {liveprobe.io/config: "${CONFIG_SHA}"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager:v0.34.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/alertmanager/alertmanager.yml
+            - --storage.path=/alertmanager
+          ports:
+            - containerPort: 9093
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9093
+            initialDelaySeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager/alertmanager.yml
+              subPath: alertmanager.yml
+            - name: webhook
+              mountPath: /etc/alertmanager/webhook
+              readOnly: true
+            - name: storage
+              mountPath: /alertmanager
+      volumes:
+        - name: config
+          configMap:
+            name: alertmanager-config
+        - name: webhook
+          secret:
+            secretName: alertmanager-webhook
+        - name: storage
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: liveprobe-observability
+spec:
+  selector:
+    app: alertmanager
+  ports:
+    - name: http
+      port: 9093
+      targetPort: 9093
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki-config
+  namespace: liveprobe-observability
+data:
+  loki.yaml: |
+    auth_enabled: false
+    server:
+      http_listen_port: 3100
+      grpc_listen_port: 9095
+      log_level: warn
+    common:
+      path_prefix: /loki
+      replication_factor: 1
+      ring:
+        kvstore:
+          store: inmemory
+      storage:
+        filesystem:
+          chunks_directory: /loki/chunks
+          rules_directory: /loki/rules
+    schema_config:
+      configs:
+        - from: "2024-01-01"
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: index_
+            period: 24h
+    # Keep the shared 48-hour Pod, event, node and host retention within the storage budget.
+    limits_config:
+      retention_period: 48h
+      reject_old_samples: true
+      reject_old_samples_max_age: 48h
+      ingestion_rate_mb: 2
+      ingestion_burst_size_mb: 4
+      per_stream_rate_limit: 1MB
+      per_stream_rate_limit_burst: 2MB
+      max_global_streams_per_user: 500
+      max_label_names_per_series: 10
+      max_line_size: 64KB
+      max_line_size_truncate: true
+      max_query_series: 500
+      max_entries_limit_per_query: 5000
+      max_query_lookback: 48h
+      # Collectors explicitly define their bounded stream labels.
+      discover_service_name: []
+      allow_structured_metadata: true
+      volume_enabled: true
+    compactor:
+      working_directory: /loki/compactor
+      compaction_interval: 10m
+      retention_enabled: true
+      retention_delete_delay: 2h
+      delete_request_store: filesystem
+    analytics:
+      reporting_enabled: false
+    pattern_ingester:
+      enabled: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: loki-data
+  namespace: liveprobe-observability
+spec:
+  accessModes: ["ReadWriteOnce"]
+  #STORAGE_CLASS#
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loki
+  namespace: liveprobe-observability
+  labels:
+    app: loki
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: loki
+  template:
+    metadata:
+      labels:
+        app: loki
+      annotations: {liveprobe.io/config: "${CONFIG_SHA}"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: loki
+          image: grafana/loki:3.7.8
+          imagePullPolicy: IfNotPresent
+          args:
+            - -config.file=/etc/loki/loki.yaml
+            - -target=all
+          ports:
+            - containerPort: 3100
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3100
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          # 256Mi was too small: queries timed out exactly when an incident produced many logs.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 384Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/loki
+            - name: data
+              mountPath: /loki
+      volumes:
+        - name: config
+          configMap:
+            name: loki-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: loki-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki
+  namespace: liveprobe-observability
+spec:
+  selector:
+    app: loki
+  ports:
+    - name: http
+      port: 3100
+      targetPort: 3100
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alloy
+  namespace: liveprobe-observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: liveprobe-alloy
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: liveprobe-alloy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: liveprobe-alloy
+subjects:
+  - kind: ServiceAccount
+    name: alloy
+    namespace: liveprobe-observability
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy-config
+  namespace: liveprobe-observability
+data:
+  config.alloy: |
+    import.file "logs" {
+      filename = file.path_join(module_path, "redaction.alloy")
+    }
+
+    // Pod logs and events use the Kubernetes API.
+    discovery.kubernetes "pods" {
+      role = "pod"
+    }
+
+    discovery.relabel "pods" {
+      targets = discovery.kubernetes.pods.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_label_app"]
+        target_label  = "app"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_part_of"]
+        target_label  = "system"
+      }
+    }
+
+    loki.source.kubernetes "pods" {
+      targets    = discovery.relabel.pods.output
+      forward_to = [loki.process.bounded.receiver]
+    }
+
+    // The API forwards events with the involved object's UID in the JSON body.
+    loki.source.api "events" {
+      http {
+        listen_address = "0.0.0.0"
+        listen_port    = 3500
+      }
+
+      use_incoming_timestamp = true
+      forward_to             = [loki.process.events.receiver]
+    }
+
+    loki.process "events" {
+      forward_to = [logs.guard.events.receiver]
+
+      stage.static_labels {
+        values = { source = "k8s_event" }
+      }
+      stage.label_keep {
+        values = ["namespace", "source"]
+      }
+    }
+
+    logs.guard "events" {
+      forward_to = [loki.write.default.receiver]
+    }
+
+    logs.guard "pods" {
+      forward_to = [logs.join.pods.receiver]
+    }
+
+    logs.join "pods" {
+      forward_to = [loki.write.default.receiver]
+    }
+
+    // Keep pod stream labels bounded.
+    loki.process "bounded" {
+      forward_to = [logs.guard.pods.receiver]
+
+      stage.label_keep {
+        values = ["namespace", "app", "system", "pod", "container"]
+      }
+    }
+
+    loki.write "default" {
+      endpoint {
+        url = "http://loki.liveprobe-observability.svc:3100/loki/api/v1/push"
+      }
+    }
+  node.alloy: |
+    import.file "logs" {
+      filename = file.path_join(module_path, "redaction.alloy")
+    }
+
+    loki.source.file "node" {
+      targets = [
+        { __path__ = "/host/var/log/messages", file = "messages" },
+        { __path__ = "/host/var/log/docker.log", file = "docker.log" },
+      ]
+      forward_to    = [logs.guard.node.receiver]
+      tail_from_end = false
+
+      file_match {
+        enabled = true
+      }
+    }
+
+    loki.process "node" {
+      forward_to = [loki.write.default.receiver]
+
+      stage.regex {
+        expression = `^(?:\[|time="?)?(?P<original_time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?:[ "\]]|$)`
+      }
+      stage.regex {
+        expression = `^(?P<syslog_time>[A-Z][a-z]{2} +\d{1,2} +\d\d:\d\d:\d\d)`
+      }
+      // Syslog dates omit a year and zone. Keep them for operations with an
+      // inferred timestamp and reserve verified timestamps for evaluation.
+      stage.timestamp {
+        source = "syslog_time"
+        format = "Jan _2 15:04:05"
+        action_on_failure = "skip"
+      }
+      stage.timestamp {
+        source = "original_time"
+        format = "RFC3339Nano"
+        action_on_failure = "skip"
+      }
+      stage.template {
+        source   = "original_time_parsed"
+        template = `{{ if .original_time }}{{ $date := toDate "2006-01-02T15:04:05.999999999Z07:00" .original_time }}{{ not $date.IsZero }}{{ else }}false{{ end }}`
+      }
+      stage.labels {
+        values = { original_time_parsed = "" }
+      }
+      stage.drop {
+        older_than = "47h"
+      }
+      stage.static_labels {
+        values = { source = "node", node = sys.env("NODE_NAME") }
+      }
+      stage.label_keep {
+        values = ["source", "node", "file", "original_time_parsed"]
+      }
+    }
+
+    logs.guard "node" {
+      forward_to = [logs.join.node.receiver]
+    }
+
+    logs.join "node" {
+      forward_to = [loki.process.node.receiver]
+    }
+
+    loki.write "default" {
+      endpoint {
+        url = "http://loki.liveprobe-observability.svc:3100/loki/api/v1/push"
+      }
+    }
+
+  redaction.alloy: |
+    // BEGIN GENERATED REDACTION GUARD
+    // Filter physical lines before multiline framing can buffer them.
+    declare "guard" {
+      argument "forward_to" {}
+
+      loki.process "guard" {
+        forward_to = argument.forward_to.value
+
+        stage.template {
+          source   = "safe_line"
+          template = `{{- define "mask" -}}
+            {{- $text := .text -}}
+            {{- range .rules.values -}}
+              {{- $text = regexReplaceAll .pattern $text .replacement -}}
+            {{- end -}}
+            {{- template "material" (dict "text" $text "rules" .rules "out" .out) -}}
+          {{- end -}}
+          {{- define "plain" -}}
+            {{- $rest := .body -}}
+            {{- $result := "" -}}
+            {{- $assignment := .rules.assignment -}}
+            {{- range regexFindAll $assignment $rest -1 -}}
+              {{- $head := regexFind (printf "(?s)^.*?%s" $assignment) $rest -}}
+              {{- if eq $head "" -}}{{- break -}}{{- end -}}
+              {{- $rest = TrimPrefix $rest $head -}}
+              {{- $raw := regexFind $.rules.value $rest -}}
+              {{- $rest = TrimPrefix $rest $raw -}}
+              {{- if or (regexMatch $.rules.header $head) (eq $raw "") (not (regexMatch $.rules.delimiter $rest)) -}}
+                {{- $result = print $result $head $.rules.redacted -}}
+                {{- $rest = "" -}}
+                {{- break -}}
+              {{- end -}}
+              {{- $quote := regexFind "^['\"]" $raw -}}
+              {{- $result = printf "%s%s%s%s%s" $result $head $quote $.rules.redacted $quote -}}
+            {{- end -}}
+            {{- template "mask" (dict "text" (print $result $rest) "rules" .rules "out" .out) -}}
+          {{- end -}}
+          {{- define "value" -}}
+            {{- $value := .value -}}
+            {{- if kindIs "map" $value -}}
+              {{- $object := dict -}}
+              {{- range $key, $item := $value -}}
+                {{- $safe := dict -}}
+                {{- template "mask" (dict "text" $key "rules" $.rules "out" $safe) -}}
+                {{- $keyName := trimAll $.rules.spaceChars $key -}}
+                {{- if or (regexMatch $.rules.sensitiveKey (regexReplaceAll "-" $keyName "_"))
+                          (regexMatch $.rules.assignmentKey (print $keyName "=")) -}}
+                  {{- $_ := set $object $safe.value $.rules.redacted -}}
+                {{- else -}}
+                  {{- $out := dict -}}
+                  {{- template "value" (dict "value" $item "state" $.state "rules" $.rules "out" $out) -}}
+                  {{- $_ := set $object $safe.value $out.value -}}
+                {{- end -}}
+              {{- end -}}
+              {{- $value = $object -}}
+            {{- else if and (kindIs "slice" $value) (gt (len $value) 0) -}}
+              {{- $items := list -}}
+              {{- range $item := $value -}}
+                {{- $out := dict -}}
+                {{- template "value" (dict "value" $item "state" $.state "rules" $.rules "out" $out) -}}
+                {{- $items = append $items $out.value -}}
+              {{- end -}}
+              {{- $value = $items -}}
+            {{- else if kindIs "string" $value -}}
+              {{- $out := dict -}}
+              {{- template "record" (dict "line" $value "state" .state "rules" .rules "out" $out) -}}
+              {{- $value = $out.value -}}
+            {{- end -}}
+            {{- $_ := set .out "value" $value -}}
+          {{- end -}}
+          {{- define "material" -}}
+            {{- $text := .text -}}
+            {{- $rules := .rules -}}
+            {{- $separators := regexSplit $rules.materialWord $text -1 -}}
+            {{- $safe := index $separators 0 -}}
+            {{- range $index, $word := regexFindAll $rules.materialWord $text -1 -}}
+              {{- $candidate := trimAll $rules.trim $word -}}
+              {{- if not (regexMatch $rules.numericField $candidate) -}}
+                {{- $reference := regexMatch $rules.reference $candidate -}}
+                {{- $between := regexSplit $rules.base64Token $word -1 -}}
+                {{- $masked := index $between 0 -}}
+                {{- range $position, $token := regexFindAll $rules.base64Token $word -1 -}}
+                  {{- if or (regexMatch $rules.base64Symbol $token)
+                             (and (not $reference) (contains "/" $token))
+                             (and (regexMatch $rules.digit $token)
+                                  (regexMatch $rules.upper $token)
+                                  (regexMatch $rules.lower $token)) -}}
+                    {{- $token = $rules.keyMaterialMask -}}
+                  {{- end -}}
+                  {{- $masked = print $masked $token (index $between (add $position 1)) -}}
+                {{- end -}}
+                {{- $word = $masked -}}
+              {{- end -}}
+              {{- $safe = print $safe $word (index $separators (add $index 1)) -}}
+            {{- end -}}
+            {{- $_ := set .out "value" $safe -}}
+          {{- end -}}
+          {{- define "json_member_count" -}}
+            {{- $members := 0 -}}
+            {{- range regexFindAll .pattern .body -1 -}}
+              {{- if hasSuffix ":" . -}}{{- $members = add $members 1 -}}{{- end -}}
+            {{- end -}}
+            {{- $_ := set .out "members" $members -}}
+          {{- end -}}
+          {{- define "record" -}}
+            {{- $line := .line -}}
+            {{- if regexMatch .rules.pem $line -}}{{- $_ := set .state "drop" true -}}{{- end -}}
+            {{- if not .state.drop -}}
+              {{- $prefix := regexFind .rules.prefix $line -}}
+              {{- $body := TrimPrefix $line $prefix -}}
+              {{- $safePrefix := dict -}}
+              {{- template "mask" (dict "text" $prefix "rules" .rules "out" $safePrefix) -}}
+              {{- $parsed := fromJson $body -}}
+              {{- $out := dict -}}
+              {{- if or (kindIs "map" $parsed) (kindIs "slice" $parsed) -}}
+                {{- template "value" (dict "value" $parsed "state" .state "rules" .rules "out" $out) -}}
+                {{- $safeBody := mustToJson $out.value -}}
+                {{- if eq $safeBody (mustToJson $parsed) -}}
+                  {{- /* A parser can discard duplicate members even when masking changes nothing. */ -}}
+                  {{- $inputMembers := dict -}}
+                  {{- $safeMembers := dict -}}
+                  {{- template "json_member_count" (dict "pattern" .rules.jsonMember "body" $body "out" $inputMembers) -}}
+                  {{- template "json_member_count" (dict "pattern" .rules.jsonMember "body" $safeBody "out" $safeMembers) -}}
+                  {{- if eq $inputMembers.members $safeMembers.members -}}{{- $safeBody = $body -}}{{- end -}}
+                {{- end -}}
+                {{- $line = print $safePrefix.value $safeBody -}}
+              {{- else -}}
+                {{- template "plain" (dict "body" $body "rules" .rules "out" $out) -}}
+                {{- $line = print $safePrefix.value $out.value -}}
+              {{- end -}}
+            {{- end -}}
+            {{- $_ := set .out "value" $line -}}
+          {{- end -}}
+          {{- $rules := dict
+            "prefix" "(?i)(?i)^[ \\t]*(?:(?:\\[?\\d{4}-\\d\\d-\\d\\d[T ]\\d\\d:\\d\\d:\\d\\d[^ \\t\\r\\n]*|time=\"\\d{4}-\\d\\d-\\d\\dT[^\"\\r\\n]+\"|[IWEF]\\d{4} [^\\]\\r\\n]+\\]|[A-Z][a-z]{2} +\\d{1,2} +\\d\\d:\\d\\d:\\d\\d \\S+ \\S+:|(?:stdout|stderr) [FP]|(?:trace|debug|info|warn(?:ing)?|error|fatal):?)[ \\t]+)*"
+            "pem" "(?i)-----(BEGIN|END) [A-Z0-9][A-Z0-9 -]*?-----"
+            "header" "(?i)\\b(?:authorization|proxy[_-]authorization|(?:set[_-])?cookie2?|x[_-](?:api[_-]?key|(?:[\\w-]+[_-])?token))(?:\\\\?[\"'])?\\s*[:=]\\s*$"
+            "assignment" "(?i)\\b(?:(?P<header>authorization|proxy[_-]authorization|(?:set[_-])?cookie2?|x[_-](?:api[_-]?key|(?:[\\w-]+[_-])?token))|password|passwd|pgpassword|pwd|secret|client[_-]secret|api[_-]?key|(?:access|refresh|id)[_-]token|(?:auth[_-]?)?token|private[_-]key|credentials?|[\\w-]+[_-](?:password|passwd|secret|api[_-]key|private[_-]key|token))(?:\\\\?[\"'])?\\s*[:=]\\s*"
+            "assignmentKey" "^(?:(?i)\\b(?:(?P<header>authorization|proxy[_-]authorization|(?:set[_-])?cookie2?|x[_-](?:api[_-]?key|(?:[\\w-]+[_-])?token))|password|passwd|pgpassword|pwd|secret|client[_-]secret|api[_-]?key|(?:access|refresh|id)[_-]token|(?:auth[_-]?)?token|private[_-]key|credentials?|[\\w-]+[_-](?:password|passwd|secret|api[_-]key|private[_-]key|token))(?:\\\\?[\"'])?\\s*[:=]\\s*)$"
+            "value" "(?i)^(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|\\[REDACTED\\]|\\{[^\\s{}\"'\\\\]+\\}|(?:(?:Bearer|Basic)\\s+)?[^\\s,;&\"'\\[\\]{}\\\\]+)"
+            "delimiter" "^(?:$|[\\s,;}&\\]])"
+            "sensitiveKey" "(?i)^(?:password|passwd|pwd|secret|client_secret|token|auth_token|access_token|refresh_token|id_token|api_key|apikey|x_api_key|authorization|proxy_authorization|cookie|set_cookie|private_key|openai_api_key|anthropic_api_key|claude_code_oauth_token|credentials?)$|(?:_password|_passwd|_secret|_api_key|_private_key)$"
+            "redacted" "[REDACTED]"
+            "spaceChars" " \t\n\r\u000b\f\u001c\u001d\u001e\u001f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+            "materialWord" "[^ \t\n\r\u000b\f\u001c\u001d\u001e\u001f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000]{24,}"
+            "trim" " \t\n\r\u000b\f\u001c\u001d\u001e\u001f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'\"|,\\()[]{}<>;:!?"
+            "base64Token" "[A-Za-z0-9+/=]{24,}"
+            "base64Symbol" "\\+|=$"
+            "digit" "[0-9]"
+            "upper" "[A-Z]"
+            "lower" "[a-z]"
+            "reference" "^(?:(?:path|url|uri|file|filename|doc_key|document_key|image)=)?(?:[a-z][a-z0-9+.-]*://[A-Za-z0-9_.-]+(?::[0-9]+)?(?:/[A-Za-z0-9_.-]+)*/?|/apis?/[a-z0-9_.-]+(?:/[a-z0-9_.-]+){2,}/?|/?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\\.[a-z][a-z0-9]{0,7}|[a-z0-9][a-z0-9_.:/-]*@sha256:[a-f0-9]{64})$"
+            "numericField" "^[a-z][A-Za-z]*=[0-9]{1,9}$"
+            "keyMaterialMask" "[REDACTED_KEY_MATERIAL]"
+            "jsonMember" "\"(?:[^\"\\\\]|\\\\.)*\"(?:[ \\t\\r\\n]*:)?"
+            "values" (list
+              (dict "pattern" "(?i)(\\b[a-z][a-z0-9+.\\-]*://[^:/\\s@]+:)[^@\\s/]+@" "replacement" "${1}[REDACTED]@")
+              (dict "pattern" "sk-[A-Za-z0-9_-]{17,}|(?:sk-(?:proj-|svcacct-|ant-)|\\bsk-)[A-Za-z0-9_-]{8,}" "replacement" "[REDACTED_KEY]")
+              (dict "pattern" "ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}" "replacement" "[REDACTED_KEY]")
+              (dict "pattern" "xox[abpr]-[A-Za-z0-9-]{20,}" "replacement" "[REDACTED_KEY]")
+              (dict "pattern" "(?:AKIA|ASIA)[0-9A-Z]{16}" "replacement" "[REDACTED_KEY]")
+              (dict "pattern" "eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}" "replacement" "[REDACTED_JWT]")
+              (dict "pattern" "(?i)(Bearer\\s+)[A-Za-z0-9._\\-~+/=]{8,}" "replacement" "${1}[REDACTED]")
+              (dict "pattern" "(?i)(Basic\\s+)[A-Za-z0-9+/=]{8,}" "replacement" "${1}[REDACTED]")
+              (dict "pattern" "(?i)(access|refresh|id)_token" "replacement" "${1}-tok")
+            ) -}}
+          {{- $state := dict "drop" false -}}
+          {{- $out := dict -}}
+          {{- template "record" (dict "line" .Entry "state" $state "rules" $rules "out" $out) -}}
+          {{- if not $state.drop -}}{{ $out.value }}{{- end -}}`
+        }
+        stage.drop {
+          source              = "safe_line"
+          expression          = `^$`
+          drop_counter_reason = "unsafe_log_line"
+        }
+        stage.output {
+          source = "safe_line"
+        }
+      }
+
+      export "receiver" {
+        value = loki.process.guard.receiver
+      }
+    }
+    // END GENERATED REDACTION GUARD
+
+    declare "join" {
+      argument "forward_to" {}
+
+      loki.process "join" {
+        forward_to = argument.forward_to.value
+
+        // Use the decoded message for framing while preserving the original line.
+        stage.json {
+          expressions = { wrapped_message = "message || msg || log || MESSAGE" }
+        }
+        stage.template {
+          source   = "framed"
+          template = `{{- $msg := or .wrapped_message .Entry -}}
+            {{- if regexMatch "(?i)^\\{.*\"(?:level|severity|timestamp|@timestamp)\"\\s*:" .Entry -}}F
+            {{- else if regexMatch "(?i)^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[T ]|[A-Z][a-z]{2} +[0-9]{1,2} +[0-9]{2}:|[IWEF][0-9]{4} |time=|\\[|\\{|(?:trace|debug|info|warn(?:ing)?|error|fatal)\\b)" $msg -}}F
+            {{- else -}}C
+            {{- end }} {{ .Entry -}}`
+        }
+        stage.output {
+          source = "framed"
+        }
+        stage.multiline {
+          firstline     = `^F `
+          max_wait_time = "1s"
+          max_lines     = 128
+        }
+        stage.replace {
+          expression = `(?m)^([FC] )`
+          replace    = ""
+        }
+      }
+
+      export "receiver" {
+        value = loki.process.join.receiver
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy
+  namespace: liveprobe-observability
+  labels:
+    app: alloy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alloy
+  template:
+    metadata:
+      labels:
+        app: alloy
+      annotations: {liveprobe.io/config: "${CONFIG_SHA}"}
+    spec:
+      serviceAccountName: alloy
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.19.2
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - /etc/alloy/config.alloy
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --storage.path=/alloy-data
+            - --stability.level=public-preview
+          ports:
+            - containerPort: 12345
+              name: http
+            - containerPort: 3500
+              name: event-input
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 12345
+            initialDelaySeconds: 5
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+              readOnly: true
+            - name: data
+              mountPath: /alloy-data
+      volumes:
+        - name: config
+          configMap:
+            name: alloy-config
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alloy-events
+  namespace: liveprobe-observability
+spec:
+  selector:
+    app: alloy
+  ports:
+    - name: event-input
+      port: 3500
+      targetPort: event-input
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: alloy-node
+  namespace: liveprobe-observability
+  labels:
+    app: alloy-node
+spec:
+  selector:
+    matchLabels:
+      app: alloy-node
+  template:
+    metadata:
+      labels:
+        app: alloy-node
+      annotations: {liveprobe.io/config: "${CONFIG_SHA}"}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+      tolerations:
+        - operator: Exists
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.19.2
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - /etc/alloy/node.alloy
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --storage.path=/alloy-data
+            - --stability.level=public-preview
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 12345
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            # The VM's root-owned syslog files can be mode 0600.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+              readOnly: true
+            - name: data
+              mountPath: /alloy-data
+            - name: node-logs
+              mountPath: /host/var/log
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: alloy-config
+        - name: data
+          emptyDir: {}
+        - name: node-logs
+          hostPath:
+            path: /var/log
+            type: Directory

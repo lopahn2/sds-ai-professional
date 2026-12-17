@@ -1,0 +1,56 @@
+# The dashboard has no Ingress. The gateway container listens on the Pod's loopback address only, so the
+# screen opens through `kubectl port-forward` (./liveprobe.sh open) by someone with access to this cluster.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dashboard
+  namespace: liveprobe-system
+  labels: {app: dashboard}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: dashboard}
+  template:
+    metadata:
+      labels: {app: dashboard}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: dashboard
+          image: ${DASHBOARD_IMAGE}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 80}
+          readinessProbe:
+            httpGet: {path: /, port: http}
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+        - name: gateway
+          image: ${API_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, app.local_gateway]
+          args:
+            - --port=${PORT}
+            - --read-key-file=/run/liveprobe-gateway/read
+            - --operator-key-file=/run/liveprobe-gateway/operator
+          readinessProbe:
+            exec: {command: [python, -c, "import socket; socket.create_connection(('127.0.0.1', ${PORT}), 2).close()"]}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: operator-gateway, mountPath: /run/liveprobe-gateway/read, subPath: read, readOnly: true}
+            - {name: operator-gateway, mountPath: /run/liveprobe-gateway/operator, subPath: operator, readOnly: true}
+      volumes:
+        - name: operator-gateway
+          secret: {secretName: liveprobe-operator-gateway, defaultMode: 0400}

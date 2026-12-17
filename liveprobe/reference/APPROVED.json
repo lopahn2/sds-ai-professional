@@ -1,0 +1,4 @@
+{
+  "note": "Optional judgement guides of your own. Put <name>.md next to this file and its sha256 here; only these exact bytes are indexed (python -m app.rag_cli ingest-guide, config use_reference_guide).",
+  "guides": {}
+}

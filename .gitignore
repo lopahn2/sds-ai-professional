@@ -1,0 +1,15 @@
+# 설정과 인증 정보
+settings.env
+.env*
+auth.json
+*.pem
+*.key
+*.kubeconfig
+
+# 빌드 결과
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,207 @@
+/* compact operational cards; geometry stays in narrative.ts. */
+.flow-canvas .flow-step {
+  --flow-role: var(--diagram-muted);
+  border: 1px solid var(--diagram-border);
+  border-radius: 10px;
+  background: var(--diagram-node);
+  color: var(--diagram-text);
+  box-shadow: var(--nds-shadow);
+}
+.flow-canvas .flow-step > button {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  grid-template-rows: 20px 16px;
+  align-content: center;
+  align-items: center;
+  gap: 2px 8px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.flow-canvas .flow-step.type-agent,
+.flow-canvas .flow-step.type-interpret { --flow-role: var(--diagram-accent); }
+.flow-canvas .flow-step.type-router,
+.flow-canvas .flow-step.type-action,
+.flow-canvas .flow-step.type-command { --flow-role: var(--diagram-warn); }
+.flow-canvas .flow-step.type-verify { --flow-role: var(--diagram-ok); }
+.flow-canvas .flow-step.type-steer { --flow-role: var(--diagram-reroute); }
+.flow-canvas .flow-role-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  color: var(--flow-role);
+}
+.flow-canvas .flow-role-icon svg { width: 20px; height: 20px; }
+.flow-canvas .flow-step-top { align-items: center; gap: 6px; }
+.flow-canvas .flow-step strong {
+  color: var(--diagram-text);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.flow-canvas .flow-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: var(--diagram-bg);
+  color: var(--diagram-muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.flow-canvas .flow-step-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--diagram-meta);
+  line-height: 1.3;
+}
+.flow-canvas .flow-depth {
+  flex: none;
+  width: 20px;
+  color: var(--diagram-meta);
+  font: 400 12px/1.3 var(--mono);
+  text-align: center;
+}
+.flow-canvas .flow-kind { flex: none; font-size: 12px; color: var(--diagram-muted); }
+.flow-canvas .flow-sub {
+  flex: 1;
+  min-width: 0;
+  color: var(--diagram-meta);
+  font-size: 12px;
+  line-height: 1.3;
+}
+.flow-canvas .flow-model { font-family: var(--mono); }
+/* Completion belongs to the badge; it does not turn every role into a green box. */
+.flow-canvas .flow-step.done { border-color: var(--diagram-border); }
+.flow-canvas .flow-state.done { color: var(--diagram-ok); }
+.flow-canvas .flow-step.planned {
+  border-style: dashed;
+  background: var(--diagram-group);
+}
+.flow-canvas .flow-step.skipped { border-style: dashed; }
+.flow-canvas .flow-step.running {
+  border: 1px solid var(--diagram-accent);
+  box-shadow: 0 0 0 1px var(--diagram-accent), var(--nds-shadow);
+}
+.flow-canvas .flow-state.running { color: var(--diagram-accent); }
+.flow-canvas .flow-state.running i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.flow-canvas .flow-step.failed { border-color: var(--diagram-danger); background: var(--diagram-node); }
+.flow-canvas .flow-state.failed { color: var(--diagram-danger); }
+.flow-canvas .flow-step.escalated { border: 1px solid var(--diagram-warn); background: var(--diagram-node); }
+.flow-canvas .flow-state.escalated { color: var(--diagram-warn); }
+.flow-canvas .flow-step.is-handoff { --flow-role: var(--diagram-warn); }
+.flow-canvas .is-handoff .flow-state.done { color: var(--diagram-warn); }
+.flow-canvas .flow-step:hover { border-color: var(--diagram-muted); }
+.flow-canvas .flow-step.selected {
+  border-color: var(--diagram-accent);
+  outline: 1px solid var(--diagram-accent);
+  outline-offset: 2px;
+  background: var(--diagram-selected);
+}
+.flow-canvas .flow-step > button:focus-visible {
+  outline: 3px solid var(--diagram-text);
+  outline-offset: 4px;
+}
+.flow-canvas.flow-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 200px;
+  padding: 24px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--diagram-muted);
+}
+.flow-canvas.flow-empty strong { color: var(--diagram-text); font-size: 14px; font-weight: 600; }
+.flow-empty .flow-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 8px;
+  border: 1px dashed var(--diagram-border);
+  border-radius: 10px;
+  color: var(--diagram-meta);
+}
+.flow-empty .flow-empty-icon svg { width: 24px; height: 24px; }
+
+.flow-canvas[data-mode="stage"] .react-flow__pane { touch-action: pan-y pinch-zoom; cursor: default; }
+.flow-canvas[data-mode="stage"] .react-flow__node { cursor: pointer; }
+.flow-canvas[data-mode="stage"]::before,
+.flow-canvas[data-mode="stage"]::after {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  width: var(--stage-fade);
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(var(--fade-angle), var(--diagram-bg), transparent);
+}
+.flow-canvas[data-mode="stage"]::before { left: 0; --fade-angle: 90deg; }
+.flow-canvas[data-mode="stage"]::after { right: 0; --fade-angle: 270deg; }
+.flow-canvas[data-before]::before, .flow-canvas[data-after]::after { opacity: .96; }
+.flow-canvas[data-compact] .flow-step > button { grid-template-columns: 16px minmax(0, 1fr); gap: 2px 4px; padding-inline: 8px; }
+.flow-canvas[data-compact] .flow-role-icon, .flow-canvas[data-compact] .flow-role-icon svg { width: 16px; height: 16px; }
+.flow-canvas[data-compact] .flow-step-top { gap: 4px; }
+.flow-canvas[data-compact] .flow-step strong { font-size: 13px; }
+.nds-theme .flow-canvas[data-compact] .flow-state { padding-inline: 4px; }
+
+/* The work ring belongs to an observed actor and stays on that actor when the
+   operator selects another card. A static badge also identifies it at rest. */
+.flow-canvas .flow-step[data-working]::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  pointer-events: none;
+  border: 2px solid var(--diagram-reroute);
+  border-radius: inherit;
+}
+.flow-canvas .flow-step[data-working] .flow-state i {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .flow-canvas .flow-step[data-working]::after { animation: flow-work-pulse 1.65s ease-out infinite; }
+  .flow-canvas[data-mode="stage"]::before, .flow-canvas[data-mode="stage"]::after { transition: opacity 140ms ease-out; }
+}
+@keyframes flow-work-pulse {
+  from { opacity: .95; box-shadow: 0 0 0 0 color-mix(in srgb, var(--diagram-reroute) 55%, transparent); }
+  75%, to { opacity: .7; box-shadow: 0 0 0 10px transparent; }
+}
+@media (max-width: 900px) {
+  .nds-theme .incident-room.tab-flow .room-columns:has(.flow-canvas[data-mode="stage"]) .flow-pane:has(.flow-canvas[data-mode="stage"]) {
+    display: flex;
+    flex: none;
+    min-height: 0;
+    height: auto;
+  }
+  .nds-theme .incident-room.tab-flow .room-columns:has(.flow-canvas[data-mode="stage"]) .room-pane.conversation-pane { display: flex; }
+  .nds-theme .incident-room.tab-flow .room-columns:has(.flow-canvas[data-mode="stage"]) .back-flow { display: none; }
+  .nds-theme .incident-room.tab-flow .room-columns:has(.flow-canvas[data-mode="stage"]) .pane-heading { min-height: 30px; padding-block: 2px; }
+  .incident-room .flow-canvas[data-mode="stage"] { height: clamp(100px, var(--stage-height, 160px), 238px); flex: none; }
+}

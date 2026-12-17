@@ -1,0 +1,46 @@
+# Applied once for every namespace in TARGET_NAMESPACES.
+# LiveProbe reads configuration here; it never gets Secret reads.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: liveprobe-config-reader, namespace: "${NAMESPACE}"}
+rules:
+  - {apiGroups: [""], resources: [configmaps], verbs: [get, list]}
+  - {apiGroups: [""], resources: [persistentvolumeclaims], verbs: [get]}
+  - {apiGroups: [autoscaling], resources: [horizontalpodautoscalers], verbs: [list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: liveprobe-config-reader, namespace: "${NAMESPACE}"}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: liveprobe-config-reader}
+subjects:
+  - {kind: ServiceAccount, namespace: liveprobe-system, name: liveprobe}
+---
+# Return a Deployment to the images of its previous revision.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: liveprobe-rollback, namespace: "${NAMESPACE}"}
+rules:
+  - {apiGroups: [apps], resources: [deployments], verbs: [get, patch]}
+  - {apiGroups: [apps], resources: [replicasets], verbs: [list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: liveprobe-rollback, namespace: "${NAMESPACE}"}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: liveprobe-rollback}
+subjects:
+  - {kind: ServiceAccount, namespace: liveprobe-system, name: rollback-controller}
+---
+# Restart, scale, change a memory limit, replace one Pod. 40-actions.yaml bounds the fields and values.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: liveprobe-safe-action, namespace: "${NAMESPACE}"}
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [get, delete]}
+  - {apiGroups: [apps], resources: [deployments], verbs: [get, patch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: liveprobe-safe-action, namespace: "${NAMESPACE}"}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: liveprobe-safe-action}
+subjects:
+  - {kind: ServiceAccount, namespace: liveprobe-system, name: safe-action-executor}
